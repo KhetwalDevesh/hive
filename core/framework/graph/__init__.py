@@ -21,7 +21,17 @@ from framework.graph.executor import GraphExecutor
 from framework.graph.flexible_executor import ExecutorConfig, FlexibleGraphExecutor
 from framework.graph.goal import Constraint, Goal, GoalStatus, SuccessCriterion
 from framework.graph.judge import HybridJudge, create_default_judge
-from framework.graph.node import NodeContext, NodeProtocol, NodeResult, NodeSpec
+from framework.graph.node import (
+    AsyncTransactionContext,
+    MemoryWriteError,
+    NodeContext,
+    NodeProtocol,
+    NodeResult,
+    NodeSpec,
+    SharedMemory,
+    TransactionContext,
+    TransactionError,
+)
 
 # Flexible execution (Worker-Judge pattern)
 from framework.graph.plan import (
@@ -54,6 +64,12 @@ __all__ = [
     "NodeContext",
     "NodeResult",
     "NodeProtocol",
+    # SharedMemory
+    "SharedMemory",
+    "TransactionError",
+    "TransactionContext",
+    "AsyncTransactionContext",
+    "MemoryWriteError",
     # Edge
     "EdgeSpec",
     "EdgeCondition",

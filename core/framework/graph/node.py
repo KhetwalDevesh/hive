@@ -247,6 +247,12 @@ class MemoryWriteError(Exception):
     pass
 
 
+class TransactionError(Exception):
+    """Raised when a transaction operation fails."""
+
+    pass
+
+
 @dataclass
 class SharedMemory:
     """
@@ -257,6 +263,21 @@ class SharedMemory:
 
     For parallel execution, use write_async() which provides per-key locking
     to prevent race conditions when multiple nodes write concurrently.
+
+    Transaction Support:
+        memory.begin_transaction()
+        try:
+            memory.write("key1", value1)
+            memory.write("key2", value2)
+            memory.commit()  # Apply all writes atomically
+        except Exception:
+            memory.rollback()  # Discard all writes
+
+        # Or use context manager:
+        with memory.transaction():
+            memory.write("key1", value1)
+            memory.write("key2", value2)
+            # Auto-commits on success, auto-rolls back on exception
     """
 
     _data: dict[str, Any] = field(default_factory=dict)
@@ -265,21 +286,178 @@ class SharedMemory:
     # Locks for thread-safe parallel execution
     _lock: asyncio.Lock | None = field(default=None, repr=False)
     _key_locks: dict[str, asyncio.Lock] = field(default_factory=dict, repr=False)
+    # Transaction support - using a dict as mutable container for shared state
+    # This allows with_permissions() to share transaction state between views
+    _txn_state: dict[str, Any] = field(default_factory=lambda: {
+        "active": False,
+        "pending": {},
+        "snapshot": None,
+    }, repr=False)
 
     def __post_init__(self) -> None:
         """Initialize the main lock if not provided."""
         if self._lock is None:
             self._lock = asyncio.Lock()
 
+    # === Transaction Methods ===
+
+    @property
+    def in_transaction(self) -> bool:
+        """Check if currently in a transaction."""
+        return self._txn_state["active"]
+
+    @property
+    def _in_transaction(self) -> bool:
+        """Internal property for backwards compatibility."""
+        return self._txn_state["active"]
+
+    @property
+    def _pending_data(self) -> dict[str, Any]:
+        """Internal property for pending transaction data."""
+        return self._txn_state["pending"]
+
+    @property
+    def _snapshot(self) -> dict[str, Any] | None:
+        """Internal property for transaction snapshot."""
+        return self._txn_state["snapshot"]
+
+    def begin_transaction(self) -> None:
+        """
+        Begin a new transaction.
+
+        All writes after this call will be buffered until commit() or rollback().
+        Reads will see pending writes from the current transaction.
+
+        Raises:
+            TransactionError: If already in a transaction
+        """
+        if self._txn_state["active"]:
+            raise TransactionError("Already in a transaction. Commit or rollback first.")
+        self._txn_state["active"] = True
+        self._txn_state["pending"] = {}
+        self._txn_state["snapshot"] = dict(self._data)  # Shallow copy for rollback
+        logger.debug("Transaction started")
+
+    def commit(self) -> None:
+        """
+        Commit the current transaction.
+
+        Applies all pending writes to the main memory atomically.
+
+        Raises:
+            TransactionError: If not in a transaction
+        """
+        if not self._txn_state["active"]:
+            raise TransactionError("Not in a transaction. Call begin_transaction() first.")
+
+        # Apply all pending writes to main data
+        self._data.update(self._txn_state["pending"])
+
+        # Clear transaction state
+        self._txn_state["pending"] = {}
+        self._txn_state["snapshot"] = None
+        self._txn_state["active"] = False
+        logger.debug("Transaction committed")
+
+    def rollback(self) -> None:
+        """
+        Rollback the current transaction.
+
+        Discards all pending writes and restores the state from before
+        begin_transaction() was called.
+
+        Raises:
+            TransactionError: If not in a transaction
+        """
+        if not self._txn_state["active"]:
+            raise TransactionError("Not in a transaction. Nothing to rollback.")
+
+        # Restore snapshot (undo any direct writes that may have happened)
+        if self._txn_state["snapshot"] is not None:
+            self._data.clear()
+            self._data.update(self._txn_state["snapshot"])
+
+        # Clear transaction state
+        self._txn_state["pending"] = {}
+        self._txn_state["snapshot"] = None
+        self._txn_state["active"] = False
+        logger.debug("Transaction rolled back")
+
+    def transaction(self) -> "TransactionContext":
+        """
+        Context manager for transactions.
+
+        Usage:
+            with memory.transaction():
+                memory.write("key1", value1)
+                memory.write("key2", value2)
+                # Auto-commits on success
+            # Auto-rolls back on exception
+        """
+        return TransactionContext(self)
+
+    # === Async Transaction Methods (for parallel execution) ===
+
+    async def begin_transaction_async(self) -> None:
+        """
+        Begin a transaction with lock protection for parallel execution.
+
+        Thread-safe version of begin_transaction() for use in async contexts.
+        """
+        async with self._lock:
+            self.begin_transaction()
+
+    async def commit_async(self) -> None:
+        """
+        Commit the transaction with lock protection for parallel execution.
+
+        Thread-safe version of commit() for use in async contexts.
+        """
+        async with self._lock:
+            self.commit()
+
+    async def rollback_async(self) -> None:
+        """
+        Rollback the transaction with lock protection for parallel execution.
+
+        Thread-safe version of rollback() for use in async contexts.
+        """
+        async with self._lock:
+            self.rollback()
+
+    def transaction_async(self) -> "AsyncTransactionContext":
+        """
+        Async context manager for transactions.
+
+        Usage:
+            async with memory.transaction_async():
+                await memory.write_async("key1", value1)
+                await memory.write_async("key2", value2)
+                # Auto-commits on success
+            # Auto-rolls back on exception
+        """
+        return AsyncTransactionContext(self)
+
+    # === Read/Write Methods ===
+
     def read(self, key: str) -> Any:
-        """Read a value from shared memory."""
+        """
+        Read a value from shared memory.
+
+        If in a transaction, pending writes are visible (read-your-writes).
+        """
         if self._allowed_read and key not in self._allowed_read:
             raise PermissionError(f"Node not allowed to read key: {key}")
+        # In transaction: check pending data first (read-your-writes semantics)
+        if self._in_transaction and key in self._pending_data:
+            return self._pending_data[key]
         return self._data.get(key)
 
     def write(self, key: str, value: Any, validate: bool = True) -> None:
         """
         Write a value to shared memory.
+
+        If in a transaction, the write is buffered until commit().
 
         Args:
             key: The memory key to write to
@@ -308,7 +486,11 @@ class SharedMemory:
                         "If this is intentional, use validate=False."
                     )
 
-        self._data[key] = value
+        # In transaction: buffer the write
+        if self._in_transaction:
+            self._pending_data[key] = value
+        else:
+            self._data[key] = value
 
     async def write_async(self, key: str, value: Any, validate: bool = True) -> None:
         """
@@ -316,6 +498,8 @@ class SharedMemory:
 
         Use this method when multiple nodes may write concurrently during
         parallel execution. Each key has its own lock to minimize contention.
+
+        If in a transaction, the write is buffered until commit().
 
         Args:
             key: The memory key to write to
@@ -350,7 +534,11 @@ class SharedMemory:
                             f"appears to be hallucinated code ({len(value)} chars). "
                             "If this is intentional, use validate=False."
                         )
-            self._data[key] = value
+            # In transaction: buffer the write
+            if self._in_transaction:
+                self._pending_data[key] = value
+            else:
+                self._data[key] = value
 
     def _contains_code_indicators(self, value: str) -> bool:
         """
@@ -414,10 +602,40 @@ class SharedMemory:
         return False
 
     def read_all(self) -> dict[str, Any]:
-        """Read all accessible data."""
+        """
+        Read all accessible data.
+
+        If in a transaction, includes pending writes (read-your-writes).
+        """
+        # Start with committed data
         if self._allowed_read:
-            return {k: v for k, v in self._data.items() if k in self._allowed_read}
-        return dict(self._data)
+            result = {k: v for k, v in self._data.items() if k in self._allowed_read}
+        else:
+            result = dict(self._data)
+
+        # Overlay pending writes if in transaction
+        if self._in_transaction:
+            if self._allowed_read:
+                for k, v in self._pending_data.items():
+                    if k in self._allowed_read:
+                        result[k] = v
+            else:
+                result.update(self._pending_data)
+
+        return result
+
+    def get_pending_changes(self) -> dict[str, Any]:
+        """
+        Get pending changes in the current transaction.
+
+        Returns an empty dict if not in a transaction.
+        Useful for debugging and previewing changes before commit.
+        """
+        if not self._in_transaction:
+            return {}
+        if self._allowed_read:
+            return {k: v for k, v in self._pending_data.items() if k in self._allowed_read}
+        return dict(self._pending_data)
 
     def with_permissions(
         self,
@@ -426,8 +644,9 @@ class SharedMemory:
     ) -> "SharedMemory":
         """Create a view with restricted permissions for a specific node.
 
-        The scoped view shares the same underlying data and locks,
-        enabling thread-safe parallel execution across scoped views.
+        The scoped view shares the same underlying data, locks, and
+        transaction state, enabling thread-safe parallel execution
+        across scoped views while maintaining transaction consistency.
         """
         return SharedMemory(
             _data=self._data,
@@ -435,7 +654,66 @@ class SharedMemory:
             _allowed_write=set(write_keys) if write_keys else set(),
             _lock=self._lock,  # Share lock for thread safety
             _key_locks=self._key_locks,  # Share key locks
+            _txn_state=self._txn_state,  # Share transaction state dict
         )
+
+
+class TransactionContext:
+    """
+    Context manager for SharedMemory transactions.
+
+    Usage:
+        with memory.transaction():
+            memory.write("key1", value1)
+            memory.write("key2", value2)
+            # Auto-commits on success, auto-rolls back on exception
+    """
+
+    def __init__(self, memory: SharedMemory):
+        self._memory = memory
+
+    def __enter__(self) -> SharedMemory:
+        self._memory.begin_transaction()
+        return self._memory
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if exc_type is not None:
+            # Exception occurred - rollback
+            self._memory.rollback()
+            return False  # Re-raise the exception
+        else:
+            # Success - commit
+            self._memory.commit()
+            return False
+
+
+class AsyncTransactionContext:
+    """
+    Async context manager for SharedMemory transactions.
+
+    Usage:
+        async with memory.transaction_async():
+            await memory.write_async("key1", value1)
+            await memory.write_async("key2", value2)
+            # Auto-commits on success, auto-rolls back on exception
+    """
+
+    def __init__(self, memory: SharedMemory):
+        self._memory = memory
+
+    async def __aenter__(self) -> SharedMemory:
+        await self._memory.begin_transaction_async()
+        return self._memory
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if exc_type is not None:
+            # Exception occurred - rollback
+            await self._memory.rollback_async()
+            return False  # Re-raise the exception
+        else:
+            # Success - commit
+            await self._memory.commit_async()
+            return False
 
 
 @dataclass
